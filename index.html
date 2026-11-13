@@ -188,7 +188,7 @@ footer .sig{color:var(--brand-01);font-weight:700}
       <label class="drop" id="dropRaz">
         <input type="file" id="fileRaz" accept=".xls,.xlsx">
         <span class="t">Razão auxiliar do ano</span>
-        <span class="d" id="descRaz">Razão auxiliar exportado do Mastermaq. Aceita blocos "CLIENTE/FORNECEDOR :" ou conta única (histórico com nº da NF).</span>
+        <span class="d" id="descRaz">Razão auxiliar exportado do Mastermaq (blocos "CLIENTE/FORNECEDOR :" ou conta única, com nº da NF no histórico) ou do Publi (blocos "Conta: 1.1.02.01…").</span>
         <span class="f" id="infoRaz">Clique ou arraste o arquivo .xls/.xlsx</span>
       </label>
     </div>
@@ -267,11 +267,11 @@ const Core = (() => {
   }
   const isDate = v => (typeof v === 'number' && v > 20000 && v < 80000) || /^\d\d\/\d\d\/\d{4}$/.test(s(v));
   function keyDeb(h) {
-    const m = h.match(/NUMERO\s+0*(\d+)/i) || h.match(/\bNF\s+0*(\d+)/i) || h.match(/\bNF[\s\-.:º°]*N?[º°.]?\s*0*(\d+)/i) || h.match(/NOTA\s+FISCAL\s*(?:N[º°.O]?\s*)?0*(\d+)/i);
+    const m = h.match(/\bNFE:?\s*0*(\d+)/i) || h.match(/NUMERO\s+0*(\d+)/i) || h.match(/\bNF\s+0*(\d+)/i) || h.match(/\bNF[\s\-.:º°]*N?[º°.]?\s*0*(\d+)/i) || h.match(/NOTA\s+FISCAL\s*(?:N[º°.O]?\s*)?0*(\d+)/i);
     return m ? parseInt(m[1], 10) : null;
   }
   function keyCred(h) {
-    const m = h.match(/NF-\s*0*(\d+)/i) || h.match(/RETEN[ÇC][ÃA]O\s+REFERENTE\s+0*(\d+)/i) || h.match(/DUPLICATA\s+0*(\d{3,})/i)
+    const m = h.match(/\bNFE:?\s*0*(\d+)/i) || h.match(/NF-\s*0*(\d+)/i) || h.match(/RETEN[ÇC][ÃA]O\s+REFERENTE\s+0*(\d+)/i) || h.match(/DUPLICATA\s+0*(\d{3,})/i)
       || h.match(/\bNF[\s.:º°]*N?[º°.]?\s*0*(\d+)/i) || h.match(/NOTA\s+FISCAL\s*(?:N[º°.O]?\s*)?0*(\d+)/i);
     return m ? parseInt(m[1], 10) : null;
   }
@@ -347,6 +347,48 @@ const Core = (() => {
   }
 
   /* --- parseCompListaUnica: composição no formato DATA | NF (col B) | VALOR --- */
+  /* composição gerada pelo próprio Conciliador JBC: blocos "CONTA :" (Publi) ou lista sem blocos (conta única) */
+  function parseCompPropria(rows, yellow) {
+    let hi = -1, cD = 0, cH = 1, cV = 2, cT = 3, cF = -1, cO = -1;
+    for (let i = 0; i < Math.min(rows.length, 30); i++) {
+      const r = rows[i] || [];
+      if (findCol(r, /^DIA$/) >= 0 && findCol(r, /^HISTORICO$/) >= 0 && findCol(r, /^SALDO PARCIAL$/) >= 0) {
+        hi = i; cD = findCol(r, /^DIA$/); cH = findCol(r, /^HISTORICO$/); cV = findCol(r, /^SALDO PARCIAL$/); cT = findCol(r, /^SALDO TOTAL$/); cF = findCol(r, /^FILIAL$/); cO = findCol(r, /^OBS$/); break; }
+    }
+    if (hi < 0) return null;
+    const info = { empresa: '', cnpj: '', periodo: '' };
+    for (let i = 0; i < hi; i++) { const r = rows[i] || []; const c0 = up(r[0]);
+      if (/^EMPRESA:?$/.test(c0)) info.empresa = s(r[1]); if (/^C\.?N\.?P\.?J\.?:?$/.test(c0)) info.cnpj = s(r[1]); if (/^PERIODO:?$/.test(c0)) info.periodo = s(r[1]); }
+    const blocos = []; let cur = null, total = null, temConta = false, temCli = false;
+    for (let i = hi + 1; i < rows.length; i++) {
+      const r = rows[i] || []; const c0 = up(r[0]), hist = s(r[cH]);
+      if (c0 === 'TOTAL') { const k = cT >= 0 && s(r[cT]) !== '' ? cT : lastIdx(r); total = k > 0 ? br(r[k]) : null; break; }
+      if (/^(CLIENTE|FORNECEDOR)\s*:$/.test(c0)) temCli = true;
+      if (/^CONTA\s*:$/.test(c0)) {
+        temConta = true;
+        let txt = hist, doc = '';
+        const md = txt.match(/\s+—\s+(?:CNPJ|CPF)\s+([\d./-]+)\s*$/); if (md) { doc = md[1]; txt = txt.slice(0, md.index); }
+        const m = txt.match(/^(\d+\.\d+\.\d+\.\d+\.\d+)\s*-\s*(.*)$/);
+        cur = { cnpj: m ? m[1] : txt, nome: m ? m[2].trim() : txt, itens: [], linha: i + 1, semCab: false, doc };
+        blocos.push(cur); continue;
+      }
+      if (/^SALDO( TOTAL)?$/.test(up(hist))) continue;
+      const v = r[cV];
+      if (s(v) === '' || (typeof v !== 'number' && isNaN(br(v)))) continue;
+      if (!cur) { cur = { cnpj: 'LISTA-UNICA', nome: 'Composição anterior', itens: [], linha: i + 1, semCab: false }; blocos.push(cur); }
+      const lista = cur.cnpj === 'LISTA-UNICA';
+      const key = /^(SALDO ANTERIOR|DIFEREN)/i.test(hist) ? null : (lista ? (nfDoHistorico(hist) ?? keyDeb(hist)) : keyPubli(hist));
+      const ob = cO >= 0 ? s(r[cO]) : '';
+      const obs = /^(APURAR|DIVERG)/i.test(ob) ? 'APURAR (pendência da composição anterior): ' + ob.replace(/^APURAR:\s*/i, '') : '';
+      cur.itens.push({ dia: fdate(r[cD]), hist, nfRaw: hist, valor: br(v), key, orig: 'ant', amarelo: !!(yellow && yellow(i, cV)), baixas: 0, obs, filial: cF >= 0 ? s(r[cF]) : '' });
+    }
+    if (temCli) return null;            // blocos CLIENTE/FORNECEDOR: o leitor padrão já cuida
+    if (!blocos.length) return null;
+    blocos.forEach(b => b.saldo = r2(b.itens.reduce((a, x) => a + x.valor, 0)));
+    const lista = !temConta;
+    return { info, blocos, total, propria: true, publi: temConta, modeloCompLista: lista };
+  }
+
   function parseCompListaUnica(rows) {
     // Cabeçalho: linha 0 com DATA / HISTÓRICO / VALOR
     // Linhas de dados: col A = data (texto ou serial), col B = nº NF (número ou "NNNNN SALDO"), col C = valor
@@ -597,7 +639,8 @@ const Core = (() => {
       alertas.push({ tipo: 'razao', texto: 'Razão conta única: ant. + débitos − créditos = ' + fmt(calcConta) + ' ≠ saldo atual ' + fmt(contaAtual) });
     }
     const conf = { compTotalArq: null, somaComp: 0, contaAnt, somaRazAnt: contaAnt || 0, somaDeb, somaCred, contaAtual, somaNotas: somaAberto, calcConta };
-    const fakeCliente = { cnpj: 'CONTA-UNICA', nome: 'Conta Única', compSaldo: null, razAnt: contaAnt, deb: somaDeb, cred: somaCred, final: contaAtual, status: 'PENDENTES', obs: [], itens };
+    const itensPend = itens.filter(x => !eq(x.aberto, 0)); // só notas pendentes: as quitadas (saldo zero) saem da composição
+    const fakeCliente = { cnpj: 'CONTA-UNICA', nome: 'Conta Única', compSaldo: null, razAnt: contaAnt, deb: somaDeb, cred: somaCred, final: contaAtual, status: 'PENDENTES', obs: [], itens: itensPend };
     return { clientes: [fakeCliente], fora: [], conf, alertas, aceites: [], modeloConta: true };
   }
 
@@ -607,7 +650,11 @@ const Core = (() => {
     const { lancamentos, contaAnt, contaAtual } = razContaUnica;
     // mapa NF → item da composição anterior
     const compPorNF = new Map();
-    (comp.blocos[0] || { itens: [] }).itens.forEach(x => { if (x.key !== null) compPorNF.set(x.key, { ...x }); });
+    const compSemNF = [];
+    (comp.blocos[0] || { itens: [] }).itens.forEach(x => {
+      if (x.key === null) { compSemNF.push(x); return; }
+      const e = compPorNF.get(x.key); if (e) e.valor = r2(e.valor + x.valor); else compPorNF.set(x.key, { ...x });
+    });
     // agrupar lançamentos do razão por NF
     const porNF = new Map();
     const semNF = [];
@@ -665,6 +712,10 @@ const Core = (() => {
         divCred: false
       });
     });
+    compSemNF.forEach((x, i) => {
+      itens.push({ id: 'clu#comp#' + i, dia: x.dia, hist: x.hist, nfRaw: x.hist, nf: null, deb: 0, cred: 0, saldo: x.valor, key: null, orig: 'ant',
+        amarelo: !!x.amarelo, baixas: 0, aberto: x.valor, obs: 'APURAR: mantido da composição anterior — sem nº de NF identificável', divCred: false });
+    });
     const divs = itens.filter(x => x.divCred);
     if (divs.length) alertas.push({ tipo: 'nota', texto: divs.length + ' NF(s) com crédito sem débito: ' + divs.map(x => 'NF ' + x.nf + ' (' + fmt(x.cred) + ')').join(', ') + ' — apurar.' });
     itens.filter(x => x.obs.startsWith('APURAR')).forEach(x => alertas.push({ tipo: 'nota', id: x.id, texto: 'NF ' + x.nf + ': ' + x.obs }));
@@ -678,11 +729,111 @@ const Core = (() => {
     if (comp.total !== null && !eq(comp.total, somaComp))
       alertas.push({ tipo: 'comp', texto: 'Composição anterior: soma dos itens (' + fmt(somaComp) + ') ≠ total do arquivo (' + fmt(comp.total) + ').' });
     const conf = { compTotalArq: comp.total, somaComp, contaAnt, somaRazAnt: contaAnt || 0, somaDeb, somaCred, contaAtual, somaNotas: somaAberto, calcConta };
-    const fakeCliente = { cnpj: 'LISTA-UNICA', nome: 'Composição Lista Única', compSaldo: somaComp, razAnt: contaAnt, deb: somaDeb, cred: somaCred, final: somaAberto, status: 'PENDENTES', obs: [], itens };
+    const itensPend = itens.filter(x => !eq(x.aberto, 0)); // só notas pendentes: as quitadas (saldo zero) saem da composição
+    const fakeCliente = { cnpj: 'LISTA-UNICA', nome: 'Composição Lista Única', compSaldo: somaComp, razAnt: contaAnt, deb: somaDeb, cred: somaCred, final: somaAberto, status: 'PENDENTES', obs: [], itens: itensPend };
     return { clientes: [fakeCliente], fora: [], conf, alertas, aceites: [], modeloConta: true, modeloCompLista: true };
   }
 
   /* --- conciliar (modelo padrão e Modo B) --- */
+  /* ===== Modelo Publi: blocos por conta contábil ("Conta: 1.1.02.01.0017 - NOME"), sem CNPJ ===== */
+  const reConta = /(\d+\.\d+\.\d+\.\d+\.\d+)\s*-\s*(.*)$/;
+  function docNaLinha(r) {
+    for (const v of r) {
+      const t = s(v); if (!t) continue;
+      const m = t.match(/(?:CNPJ|CPF)\s*[:.]?\s*([\d][\d.\/\-\s]{9,19}\d)/i);
+      if (m && [11, 14].includes(m[1].replace(/\D/g, '').length)) return m[1].replace(/\s+/g, '');
+      if (isDoc(t) && /[.\/-]/.test(t)) return t;
+    }
+    return '';
+  }
+  function keyPubli(h) {
+    const t = s(h).replace(/\.0$/, '');
+    let m = t.match(/\bNFE:?\s*0*(\d+)/i); if (m) return parseInt(m[1], 10);
+    m = t.match(/^\s*0*(\d+)\b/); if (m) return parseInt(m[1], 10);
+    return keyDeb(t);
+  }
+  function parseCompPubli(rows) {
+    let cD = 0, cH = 1, cV = 3, cF = 5, cN = 6;
+    for (const r of rows) { const d = findCol(r, /^DATA$/), h = findCol(r, /^HISTORICO$/), v = findCol(r, /^DEBITO$/);
+      if (d >= 0 && h >= 0 && v >= 0) { cD = d; cH = h; cV = v; const f = findCol(r, /^EMPRESA$/); if (f >= 0) { cF = f; cN = f + 1; } break; } }
+    const blocos = new Map(); const ordem = []; let cur = null, ant2023 = false, total = null;
+    const bloco = (code, nome) => { if (!blocos.has(code)) { blocos.set(code, { cnpj: code, nome: nome, itens: [], linha: 0, semCab: false }); ordem.push(code); } return blocos.get(code); };
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i] || []; const c0 = up(r[0]), c1 = s(r[1]);
+      const mC = /^CONTA:/i.test(c1) ? c1.match(reConta) : null;
+      if (mC) { const nm = mC[2].replace(/\s+/g, ' ').trim(); const d0 = docNaLinha(r.filter((v, j) => j !== 1)) || (docNaLinha([nm]) ? docNaLinha([nm]) : '');
+        cur = bloco(mC[1], nm.replace(/\s*-?\s*(CNPJ|CPF)\s*[:.]?\s*[\d.\/\-\s]{11,20}$/i, '').trim()); cur.linha = cur.linha || i + 1; if (d0 && !cur.doc) cur.doc = d0; ant2023 = false; continue; }
+      if (/TOTAL\s*DA\s*CONTA/i.test(c1.replace(/\s+/g, ' ')) || /TOTALDACONTA/i.test(c1)) { cur = null; continue; }
+      if (/SALDO ANTERIOR A \d{4}/.test(up(c1))) { ant2023 = c1.match(/\d{4}/)[0]; cur = null; continue; }
+      if (/^SALDO DO BALANCETE/.test(c0)) { const k = lastIdx(r); total = k > 0 ? br(r[k]) : null; break; }
+      if (/^SALDO DO RAZAO|^DIFERENCA/.test(c0)) continue;
+      if (ant2023) {
+        const mc = s(r[0]).match(/^(\d+\.\d+\.\d+\.\d+\.\d+)$/); const k = lastIdx(r);
+        if (mc && k > 1 && typeof r[k] === 'number') {
+          const b = bloco(mc[1], c1.replace(/\s+/g, ' ').trim());
+          b.itens.push({ dia: '', hist: 'SALDO ANTERIOR A ' + ant2023, valor: r[k], key: null, orig: 'ant', amarelo: false, baixas: 0, obs: '', filial: '' });
+        }
+        continue;
+      }
+      if (cur && !cur.doc) { const d = docNaLinha(r); if (d) { cur.doc = d; if (typeof r[cV] !== 'number') continue; } }
+      if (!cur || up(r[cH]) === 'HISTORICO') continue;
+      const v = r[cV];
+      if (typeof v !== 'number' && !(s(v) && !isNaN(br(v)) && /\d/.test(s(v)))) continue;
+      const hist = s(r[cH]).replace(/^(\d+)\.0$/, '$1');
+      if (!hist && s(r[cD]) === '') continue;
+      const nota = s(r[cN]);
+      cur.itens.push({ dia: fdate(r[cD]), hist, valor: br(v), key: /^SALDO ANTERIOR/i.test(hist) ? null : keyPubli(hist), orig: 'ant', amarelo: false, baixas: 0,
+        obs: nota && !/^ok$/i.test(nota) ? 'Anotação na composição: ' + nota : '', filial: s(r[cF]) });
+    }
+    const lista = ordem.map(k => blocos.get(k));
+    lista.forEach(b => b.saldo = r2(b.itens.reduce((a, x) => a + x.valor, 0)));
+    return { info: { empresa: '', cnpj: '', periodo: '' }, blocos: lista, total, publi: true };
+  }
+  function parseRazaoPubli(rows, modo) {
+    const sg = modo === 'fornecedor' ? -1 : 1;
+    let cD = 1, cH = 2, cDeb = 7, cCred = 8, cS = 9, cF = 10;
+    for (const r of rows) { const d = findCol(r, /^DEBITO$/), c = findCol(r, /^CREDITO$/);
+      if (d >= 0 && c >= 0 && findCol(r, /^RAZAO SOCIAL$/) >= 0) { cDeb = d; cCred = c; cD = findCol(r, /^DATA$/); cH = findCol(r, /^HISTORICO$/); cS = findCol(r, /^SALDO$/); const f = findCol(r, /^EMPRESA$/); if (f >= 0) cF = f; break; } }
+    const info = { empresa: '', periodo: '', cnpj: '' };
+    const blocos = []; let cur = null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i] || [];
+      const linha = r.map(s).join(' ');
+      if (!info.empresa && /RAZ[ÃA]O AUXILIAR/i.test(linha)) info.empresa = r.map(s).filter(v => v && !/RAZ[ÃA]O AUXILIAR|LIVRO/i.test(v))[0] || '';
+      if (!info.cnpj) { const m = linha.match(/CNPJ:\s*([\d./-]+)/); if (m) info.cnpj = m[1]; }
+      if (!info.periodo) { const m = linha.match(/Per[ií]odo:\s*([^\s].*?)(\s{2,}|$)/i); if (m) info.periodo = m[1].trim(); }
+      const mC = r.map(s).find(v => /^Conta:/i.test(v));
+      if (mC && reConta.test(mC)) { const m = mC.match(reConta); cur = { cnpj: m[1], nome: m[2].replace(/\s+/g, ' ').trim(), saldoAnt: 0, deb: 0, cred: 0, saldoFinal: null, lanc: [], linha: i + 1, doc: docNaLinha(r.filter(v => s(v) !== mC)) }; blocos.push(cur); continue; }
+      if (cur && !cur.doc && !cur.lanc.length) { const d = docNaLinha(r); if (d) cur.doc = d; }
+      if (!cur) continue;
+      if (r.some(v => /\*\*\*\s*SALDO ANTERIOR/i.test(s(v)))) { cur.saldoAnt = sg * br(r[cS]); continue; }
+      if (r.some(v => /\*\*\s*TOTAL DA CONTA/i.test(s(v)))) { cur.saldoFinal = sg * br(r[cS]); cur = null; continue; }
+      const temD = s(r[cDeb]) !== '' && br(r[cDeb]) !== 0, temC = s(r[cCred]) !== '' && br(r[cCred]) !== 0;
+      if ((r[cD] instanceof Date || typeof r[cD] === 'number' || isDate(r[cD])) && (temD || temC)) {
+        let d = temD ? br(r[cDeb]) : 0, c = temC ? br(r[cCred]) : 0;
+        if (sg < 0) { const t = d; d = c; c = t; }
+        cur.deb += d; cur.cred += c; cur.lanc.push({ dia: fdate(r[cD]), hist: s(r[cH]).replace(/\s+/g, ' '), deb: d, cred: c, filial: s(r[cF]) });
+      }
+    }
+    const m = (info.periodo || '').match(/(\d{2})\s*$/); if (m) info.periodo += ' (20' + m[1] + ')';
+    const contaAnt = r2(blocos.reduce((a, b) => a + b.saldoAnt, 0));
+    const contaAtual = r2(blocos.reduce((a, b) => a + (b.saldoFinal !== null ? b.saldoFinal : b.saldoAnt + b.deb - b.cred), 0));
+    return { info, blocos, contaAnt, contaAtual, publi: true, layout: { cDeb, cCred, cH } };
+  }
+  /* contas da composição que não aparecem no razão (o Publi só imprime contas com movimento): replica o saldo */
+  function replicarContasPubli(comp, raz) {
+    const tem = new Set(raz.blocos.map(b => b.cnpj)); let n = 0, soma = 0;
+    comp.blocos.forEach(b => {
+      if (!b.cnpj || tem.has(b.cnpj)) return;
+      raz.blocos.push({ cnpj: b.cnpj, doc: b.doc || '', nome: b.nome, saldoAnt: b.saldo, deb: 0, cred: 0, saldoFinal: b.saldo, lanc: [], replicada: true });
+      n++; soma = r2(soma + b.saldo);
+    });
+    if (raz.contaAnt !== null) raz.contaAnt = r2(raz.contaAnt + soma);
+    if (raz.contaAtual !== null) raz.contaAtual = r2(raz.contaAtual + soma);
+    raz.replicadas = { n, soma };
+    return raz;
+  }
+
   function conciliar(comp, raz, modo) {
     // Modo B: comp === null → partir do saldo anterior do razão
     if (comp === null) {
@@ -696,7 +847,7 @@ const Core = (() => {
     raz.blocos.forEach(b => {
       const calc = b.saldoAnt + b.deb - b.cred;
       if (b.saldoFinal !== null && !eq(calc, b.saldoFinal)) alertas.push({ tipo: 'razao', texto: `Razão, ${b.cnpj} ${b.nome}: saldo anterior + notas − baixas (${fmt(calc)}) não bate com o saldo do ${ent} (${fmt(b.saldoFinal)}).` });
-      const x = R.get(b.cnpj) || { cnpj: b.cnpj, nome: b.nome, saldoAnt: 0, deb: 0, cred: 0, saldoFinal: 0, lanc: [], nBlocos: 0 };
+      const x = R.get(b.cnpj) || { cnpj: b.cnpj, nome: b.nome, saldoAnt: 0, deb: 0, cred: 0, saldoFinal: 0, lanc: [], nBlocos: 0, replicada: !!b.replicada, doc: b.doc || '' };
       x.saldoAnt += b.saldoAnt; x.deb += b.deb; x.cred += b.cred; x.saldoFinal += (b.saldoFinal !== null ? b.saldoFinal : calc);
       x.lanc.push(...b.lanc); x.nBlocos++; R.set(b.cnpj, x);
     });
@@ -715,7 +866,7 @@ const Core = (() => {
         else { k = 'SEM CNPJ – ' + b.nome; vinc = `${ent} sem cabeçalho (linha ${b.linha}), não foi possível vincular — apurar.`; }
         alertas.push({ tipo: 'comp', texto: `${b.nome}: ${vinc}` });
       }
-      const x = C.get(k) || { cnpj: k, nome: b.nome, itens: [], saldo: 0, vinc: '' };
+      const x = C.get(k) || { cnpj: k, nome: b.nome, itens: [], saldo: 0, vinc: '', doc: '' }; if (b.doc && !x.doc) x.doc = b.doc;
       x.itens.push(...b.itens); x.saldo = r2(x.saldo + b.saldo); if (vinc) x.vinc = vinc; C.set(k, x);
     });
     const somaComp = r2([...C.values()].reduce((a, x) => a + x.saldo, 0));
@@ -727,7 +878,7 @@ const Core = (() => {
     const clientes = [], fora = [];
     chaves.forEach(k => {
       const c = C.get(k), r = R.get(k);
-      const nome = c ? c.nome : r.nome;
+      const nome = (raz.publi && r && !r.replicada) ? r.nome : (c ? c.nome : r.nome);
       let itens = [];
       if (c && r && eq(c.saldo, r.saldoAnt)) itens = c.itens.map(x => ({ ...x }));
       else if (c && r && !eq(r.saldoAnt, 0)) {
@@ -737,13 +888,16 @@ const Core = (() => {
           obs: `APURAR: composição anterior ${fmt(c.saldo)} × saldo anterior no razão ${fmt(r.saldoAnt)}.` });
       }
       else if (c) fora.push({ cnpj: k, nome, itens: c.itens, saldo: c.saldo, razAnt: r ? r.saldoAnt : null });
-      const resumo = { cnpj: k, nome, compSaldo: c ? c.saldo : null, razAnt: r ? r2(r.saldoAnt) : null, deb: r ? r2(r.deb) : null, cred: r ? r2(r.cred) : null, final: r ? r2(r.saldoFinal) : null, obs: [] };
+      else if (!c && r && !eq(r.saldoAnt, 0)) itens.push({ dia: '', hist: 'SALDO ANTERIOR SEM COMPOSIÇÃO', valor: r2(r.saldoAnt), key: null, orig: 'ajuste', amarelo: false, baixas: 0,
+          obs: `APURAR: o razão abre com saldo anterior de ${fmt(r.saldoAnt)}, mas este ${ent} não está na composição anterior.` });
+      const resumo = { cnpj: k, doc: (c && c.doc) || (r && r.doc) || '', nome, compSaldo: c ? c.saldo : null, razAnt: r ? r2(r.saldoAnt) : null, deb: r ? r2(r.deb) : null, cred: r ? r2(r.cred) : null, final: r ? r2(r.saldoFinal) : null, obs: [] };
       if (c && c.vinc) resumo.obs.push(c.vinc);
-      if (r && r.nBlocos > 1) resumo.obs.push(`CNPJ aparece em ${r.nBlocos} blocos no razão — valores somados.`);
-      if (c && r && norm(c.nome) !== norm(r.nome)) resumo.obs.push(`Nome no razão: ${r.nome}.`);
+      if (r && r.nBlocos > 1) resumo.obs.push(`${raz.publi ? 'Conta' : 'CNPJ'} aparece em ${r.nBlocos} blocos no razão — valores somados.`);
+      if (c && r && !r.replicada && !raz.publi && norm(c.nome) !== norm(r.nome)) resumo.obs.push(`Nome no razão: ${r.nome}.`);
+      if (r && r.replicada) resumo.obs.push('Conta sem movimento no razão do período — saldo replicado da composição anterior.');
       if (!r) { resumo.status = 'AUSENTES DO RAZÃO'; resumo.obs.push('APURAR: consta na composição anterior mas não aparece no razão.'); clientes.push({ ...resumo, itens: [] }); return; }
       if (c && !eq(c.saldo, r.saldoAnt)) resumo.obs.push(`APURAR: composição anterior = ${fmt(c.saldo)}, mas o razão abre com saldo anterior ${fmt(r.saldoAnt)}.`);
-      r.lanc.forEach(l => { if (l.deb) itens.push({ dia: l.dia, hist: l.hist, valor: l.deb, key: keyDeb(l.hist), orig: 'atual', amarelo: false, baixas: 0, obs: '' }); });
+      r.lanc.forEach(l => { if (l.deb) itens.push({ dia: l.dia, hist: l.hist, valor: l.deb, key: keyDeb(l.hist), orig: 'atual', amarelo: false, baixas: 0, obs: '', filial: l.filial || '' }); });
       const avulsos = [];
       r.lanc.forEach(l => {
         if (!l.cred) return;
@@ -758,7 +912,7 @@ const Core = (() => {
           }
           if (rest > 0.005) alvo[alvo.length - 1].baixas += rest;
         } else {
-          avulsos.push({ dia: l.dia, hist: l.hist, valor: -l.cred, key: kk, orig: 'atual', amarelo: false, baixas: 0,
+          avulsos.push({ dia: l.dia, hist: l.hist, valor: -l.cred, key: kk, orig: 'atual', amarelo: false, baixas: 0, filial: l.filial || '',
             obs: `APURAR: ${baixaTxt} sem nota correspondente em aberto` + (kk !== null ? ` (NF ${kk} não localizada neste ${ent})` : ' (histórico sem nº de NF)') });
         }
       });
@@ -829,7 +983,7 @@ const Core = (() => {
     out.alertas = out.alertas.filter(a => !(a.id && aceites && aceites[a.id]));
     return out;
   }
-  return { parseComp, parseCompListaUnica, parseRazao, parseRazaoContaUnica, conciliar, conciliarContaUnica, conciliarComListaUnica, aplicarAceites, fmt, r2, eq, s, nfDoHistorico };
+  return { parseCompPropria, parseCompPubli, parseRazaoPubli, replicarContasPubli, parseComp, parseCompListaUnica, parseRazao, parseRazaoContaUnica, conciliar, conciliarContaUnica, conciliarComListaUnica, aplicarAceites, fmt, r2, eq, s, nfDoHistorico };
 })();
 
 
@@ -843,7 +997,7 @@ async function montarExcel(ExcelJS, res, meta) {
   const AZUL = { name: F, color: { argb: 'FF0000FF' } }, NORM = { name: F }, BOLD = { name: F, bold: true }, RED = { name: F, bold: true, color: { argb: 'FFC00000' } };
   const ano = meta.anoAtual || '';
   const forn = meta.modo === 'fornecedor';
-  const ENT = forn ? 'FORNECEDOR' : 'CLIENTE', ENTS = forn ? 'FORNECEDORES' : 'CLIENTES';
+  const ENTS = forn ? 'FORNECEDORES' : 'CLIENTES', ENT = meta.publi ? 'CONTA' : (forn ? 'FORNECEDOR' : 'CLIENTE');
   // Paleta pastel (xlwt 41-47 equivalentes em ARGB)
   const BRAND = '990024';
   const HDR = 'BDD7EE';     // azul claro - cabeçalhos de seção
@@ -855,7 +1009,7 @@ async function montarExcel(ExcelJS, res, meta) {
   const AZULCINZA = 'D9E1F2'; // azul-cinza - títulos de seção
   const CLIFILL = forn ? null : 'F5F5F5';
   const LBL_EMI = forn ? 'Créditos (notas)' : 'Débitos (notas)', LBL_BX = forn ? 'Débitos (pagamentos)' : 'Créditos (recebimentos)';
-  const fim = '31/12/' + ano;
+  const fim = meta.fimPeriodo || ('31/12/' + ano);
   const sum = (a, f) => a.reduce((t, x) => t + (f(x) || 0), 0);
 
   /* ---- aba 1 ---- */
@@ -869,7 +1023,8 @@ async function montarExcel(ExcelJS, res, meta) {
   ws.getCell(1, 5).font = { name: F, italic: true, color: { argb: 'FF595959' } };
   if (meta.modoB) { ws.getCell(2, 5).value = 'Modo B: sem composição anterior — parte do saldo anterior do razão.'; ws.getCell(2, 5).font = { name: F, italic: true, color: { argb: 'FF7D5A00' } }; }
   if (meta.contaUnica) { ws.getCell(3, 5).value = 'Modelo conta única: cruzamento por nº de NF no histórico.'; ws.getCell(3, 5).font = { name: F, italic: true, color: { argb: 'FF1F5C8B' } }; }
-  ['DIA', 'HISTÓRICO', 'SALDO PARCIAL', 'SALDO TOTAL', 'OBS'].forEach((h, i) => {
+  if (meta.publi) { ws.getCell(3, 5).value = 'Modelo Publi: contas por código contábil, cruzamento por nº da NFE. FILIAL = coluna Empresa.'; ws.getCell(3, 5).font = { name: F, italic: true, color: { argb: 'FF1F5C8B' } }; ws.getColumn(6).width = 9; }
+  (meta.publi ? ['DIA', 'HISTÓRICO', 'SALDO PARCIAL', 'SALDO TOTAL', 'OBS', 'FILIAL'] : ['DIA', 'HISTÓRICO', 'SALDO PARCIAL', 'SALDO TOTAL', 'OBS']).forEach((h, i) => {
     const c = ws.getCell(5, i + 1); c.value = h; c.font = { name: F, bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = fill(BRAND); c.alignment = { horizontal: 'center' };
   });
   let row = 6;
@@ -900,7 +1055,7 @@ async function montarExcel(ExcelJS, res, meta) {
     }
   } else {
     res.clientes.filter(c => c.itens.length).forEach(cl => {
-      ws.getCell(row, 1).value = ENT + ' :'; ws.getCell(row, 2).value = cl.cnpj + '- ' + cl.nome;
+      ws.getCell(row, 1).value = ENT + ' :'; ws.getCell(row, 2).value = cl.cnpj + '- ' + cl.nome + (cl.doc && cl.doc !== cl.cnpj ? ' — ' + (cl.doc.replace(/\D/g, '').length === 11 ? 'CPF ' : 'CNPJ ') + cl.doc : '');
       for (let c = 1; c <= 5; c++) { if (CLIFILL) ws.getCell(row, c).fill = fill(CLIFILL); ws.getCell(row, c).font = BOLD; }
       const vinc = cl.obs.find(o => /cabeçalho/.test(o));
       if (vinc) { const c = ws.getCell(row, 5); c.value = 'APURAR: ' + vinc; c.font = RED; c.fill = fill(PESSEGO); c.alignment = { wrapText: true, vertical: 'top' }; }
@@ -910,6 +1065,7 @@ async function montarExcel(ExcelJS, res, meta) {
         ws.getCell(row, 2).value = x.hist; ws.getCell(row, 2).font = NORM;
         const v = ws.getCell(row, 3); v.value = Core.r2(x.aberto); v.numFmt = NUM; v.font = AZUL;
         if (x.obs) { const o = ws.getCell(row, 5); o.value = x.obs; o.font = x.obs.startsWith('APURAR') ? RED : NORM; o.alignment = { wrapText: true, vertical: 'top' }; }
+        if (meta.publi && x.filial !== undefined && x.filial !== '') { const fc = ws.getCell(row, 6); fc.value = /^\d+$/.test(String(x.filial)) ? Number(x.filial) : x.filial; fc.font = NORM; fc.alignment = { horizontal: 'center' }; }
         if (x.divCred) for (let c = 1; c <= 5; c++) ws.getCell(row, c).fill = fill(ROSA);
         else if (x.obs && x.obs.startsWith('APURAR')) for (let c = 1; c <= 5; c++) ws.getCell(row, c).fill = fill(PESSEGO);
         else if (x.amarelo) v.fill = fill(AMARELO);
@@ -969,7 +1125,7 @@ async function montarExcel(ExcelJS, res, meta) {
     for (let k = 1; k <= 9; k++) rs.getCell(row, k).fill = fill(AZULCINZA);
     row++; hdr(row); rs.getRow(row).height = 30; row++; const first = row;
     items.forEach(x => {
-      rs.getCell(row, 1).value = x.cnpj; rs.getCell(row, 2).value = x.nome;
+      rs.getCell(row, 1).value = x.doc && x.doc !== x.cnpj ? x.cnpj + ' | ' + x.doc : x.cnpj; rs.getCell(row, 2).value = x.nome;
       if (x.compSaldo !== null) { rs.getCell(row, 3).value = x.compSaldo; rs.getCell(row, 3).font = AZUL; }
       if (x.razAnt !== null) {
         [[4, x.razAnt], [5, x.deb], [6, x.cred]].forEach(([k, v]) => { rs.getCell(row, k).value = v; rs.getCell(row, k).font = AZUL; });
@@ -1070,10 +1226,10 @@ async function montarExcel(ExcelJS, res, meta) {
   const SECOES = ['PENDENTES', 'SEM MOVIMENTO', 'QUITADOS', 'NOVOS', 'AUSENTES DO RAZÃO'];
   const ABR = { 'PENDENTES': 'PEN', 'SEM MOVIMENTO': 'SEM', 'QUITADOS': 'QUI', 'NOVOS': 'NOV', 'AUSENTES DO RAZÃO': 'AUS' };
   const TXT = {
-    cliente: { titulo: 'Clientes', nome: 'Cliente', emi: 'Débitos (notas)', bx: 'Créditos (receb.)', comp: 'Planilha com a aba CLIENTES-AAAA (linhas "CLIENTE :", notas e SALDO).',
+    cliente: { titulo: 'Clientes', nome: 'Cliente', emi: 'Débitos (notas)', bx: 'Créditos (receb.)', comp: 'Mastermaq: aba CLIENTES-AAAA (linhas "CLIENTE :", notas e SALDO). Publi: abas mensais com blocos "Conta:" — usa a última aba.',
       regra: '<b>Conta de clientes (ativo).</b> Débito = nota emitida. Crédito = recebimento ou retenção, ligado à nota pelo número no histórico. Saldo devedor é o normal.',
       fim: 'Clientes: débito = nota emitida; crédito = recebimento ou retenção. Recebimento sem número de nota não é baixado e fica separado para apuração.' },
-    fornecedor: { titulo: 'Fornecedores', nome: 'Fornecedor', emi: 'Créditos (notas)', bx: 'Débitos (pagtos.)', comp: 'Planilha com a aba FORNECEDORES-AAAA (linhas "FORNECEDOR :", notas e SALDO).',
+    fornecedor: { titulo: 'Fornecedores', nome: 'Fornecedor', emi: 'Créditos (notas)', bx: 'Débitos (pagtos.)', comp: 'Mastermaq: aba FORNECEDORES-AAAA (linhas "FORNECEDOR :", notas e SALDO). Publi: abas mensais com blocos "Conta:" — usa a última aba.',
       regra: '<b>Conta de fornecedores (passivo).</b> Crédito = nota recebida do fornecedor. Débito = pagamento, ligado à nota pelo número no histórico. Saldo credor é o normal.',
       fim: 'Fornecedores: crédito = nota recebida; débito = pagamento. Pagamento sem número de nota não é baixado e fica separado para apuração.' } };
   const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -1117,8 +1273,28 @@ async function montarExcel(ExcelJS, res, meta) {
     return !rows.some(r => /^(CLIENTE|FORNECEDOR)\s*:?$/.test(nrm(r[0])));
   }
 
+  const nrmP = v => String(v ?? '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const ehCompPubli = rows => rows.some(r => /^CONTA:\s*\d+\.\d+\.\d+\.\d+\.\d+/.test(nrmP(r[1])))
+    && rows.some(r => r.some(v => nrmP(v) === 'HISTORICO') && r.some(v => nrmP(v) === 'CHAVE') && r.some(v => nrmP(v) === 'DEBITO'));
+  const ehRazPubli = rows => rows.some(r => r.some(v => /^CONTA:\s*\d+\.\d+\.\d+\.\d+\.\d+/.test(nrmP(v))))
+    && rows.some(r => r.some(v => nrmP(v) === 'RAZAO SOCIAL') && r.some(v => nrmP(v) === 'DEBITO') && r.some(v => nrmP(v) === 'CREDITO'));
   async function carregarComp(file) {
     const wb = await lerArquivo(file);
+    // 0a. Composição gerada pelo próprio Conciliador (blocos CONTA : ou lista de conta única)
+    const yellowDe = ws => (i, c) => { const cell = ws[XLSX.utils.encode_cell({ r: i, c })]; const rgb = cell && cell.s && cell.s.fgColor && cell.s.fgColor.rgb; return ['FFFF00', 'FFCC00', 'FFFF99'].includes(rgb); };
+    for (const n of [...wb.SheetNames].sort((a, b) => (/^(CLIENTES|FORNECEDORES)-\d{4}$/i.test(b) ? 1 : 0) - (/^(CLIENTES|FORNECEDORES)-\d{4}$/i.test(a) ? 1 : 0))) {
+      const rows = toRows(wb.Sheets[n]);
+      const comp = Core.parseCompPropria(rows, yellowDe(wb.Sheets[n]));
+      if (comp && comp.blocos.length) { comp.aba = n; comp.arquivo = file.name; return comp; }
+    }
+    // 0. Modelo Publi: abas mensais com blocos "Conta:"; usa sempre a ÚLTIMA aba nesse formato
+    for (let i = wb.SheetNames.length - 1; i >= 0; i--) {
+      const n = wb.SheetNames[i]; const rows = toRows(wb.Sheets[n]);
+      if (ehCompPubli(rows)) {
+        const comp = Core.parseCompPubli(rows); comp.aba = n; comp.arquivo = file.name;
+        if (comp.blocos.length) return comp;
+      }
+    }
     const pref = state.modo === 'fornecedor' ? /FORNEC/i : /CLIENT/i;
     const ano = n => { const m = n.match(/(19|20)\d\d/); return m ? parseInt(m[0], 10) : 0; };
     // 1. Tenta modelo padrão com blocos CLIENTE:/FORNECEDOR:
@@ -1127,7 +1303,7 @@ async function montarExcel(ExcelJS, res, meta) {
     if (cands.length) {
       cands.sort((x, y) => y.p - x.p || y.a - x.a || x.i - y.i);
       const aba = cands[0];
-      const yellow = (i, c) => { const cell = aba.ws[XLSX.utils.encode_cell({ r: i, c })]; const rgb = cell && cell.s && cell.s.fgColor && cell.s.fgColor.rgb; return rgb === 'FFFF00' || rgb === 'FFCC00'; };
+      const yellow = (i, c) => { const cell = aba.ws[XLSX.utils.encode_cell({ r: i, c })]; const rgb = cell && cell.s && cell.s.fgColor && cell.s.fgColor.rgb; return ['FFFF00', 'FFCC00', 'FFFF99'].includes(rgb); };
       const comp = Core.parseComp(aba.rows, yellow); comp.aba = aba.nome; comp.arquivo = file.name;
       if (comp.blocos.length) return comp;
     }
@@ -1145,6 +1321,7 @@ async function montarExcel(ExcelJS, res, meta) {
 
   async function carregarRaz(file) {
     const wb = await lerArquivo(file);
+    for (const n of wb.SheetNames) { const rows = toRows(wb.Sheets[n]); if (ehRazPubli(rows)) return { rows, aba: n, arquivo: file.name, modeloConta: false, publi: true }; }
     const nrm = v => String(v).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
     // Helper: detecta coluna DÉBITO ou CRÉDITO (aceita "DÉBITO MÊS", "DÉBITO PERÍODO" etc.)
     const temDeb  = r => r.some(v => /^DEBITO/.test(nrm(v)));
@@ -1166,6 +1343,7 @@ async function montarExcel(ExcelJS, res, meta) {
   }
 
   const razParsed = () => {
+    if (state.razRows.publi) { const r = Core.parseRazaoPubli(state.razRows.rows, state.modo); r.arquivo = state.razRows.arquivo; return r; }
     if (state.razRows.modeloConta) {
       const r = Core.parseRazaoContaUnica(state.razRows.rows, state.modo);
       r.arquivo = state.razRows.arquivo; return r;
@@ -1173,6 +1351,7 @@ async function montarExcel(ExcelJS, res, meta) {
     const r = Core.parseRazao(state.razRows.rows, state.modo); r.arquivo = state.razRows.arquivo; return r;
   };
   function infoRaz() {
+    if (state.razRows.publi) { const r = Core.parseRazaoPubli(state.razRows.rows, state.modo); return `${state.razRows.arquivo} · modelo Publi · ${r.blocos.length} contas com movimento · saldo final ${fmt(r.contaAtual)}`; }
     if (state.razRows.modeloConta) return `${state.razRows.arquivo} · Conta única detectada · modelo por NF`;
     const r = Core.parseRazao(state.razRows.rows, state.modo);
     return `${state.razRows.arquivo} · ${r.blocos.length} blocos · saldo atual ${r.contaAtual !== null ? fmt(r.contaAtual) : 'não informado'}`;
@@ -1193,7 +1372,7 @@ async function montarExcel(ExcelJS, res, meta) {
     fileComp.disabled = mb;
     if (mb) {
       state.comp = null;
-      $('infoComp').textContent = 'Desabilitado — Modo B ativo';
+      $('infoComp').textContent = 'Desabilitado — sem composição anterior';
       dropComp.classList.remove('loaded', 'err');
     }
     $('bannerModoB').hidden = !mb;
@@ -1215,9 +1394,14 @@ async function montarExcel(ExcelJS, res, meta) {
         if (alvo === 'comp') {
           state.comp = await carregarComp(file);
           const x = state.comp;
-          if (x.modeloCompLista) {
+          if (x.propria) {
+            const itens = x.blocos.reduce((a, b) => a + b.itens.length, 0);
+            info.textContent = `${file.name} · aba ${x.aba} · composição gerada pelo Conciliador JBC (${x.publi ? 'modelo Publi, ' + x.blocos.length + ' contas' : 'conta única'}) · ${itens} itens · total ${x.total !== null ? fmt(x.total) : 'sem linha TOTAL'}`;
+          } else if (x.modeloCompLista) {
             const itens = x.blocos[0] ? x.blocos[0].itens.length : 0;
             info.textContent = `${file.name} · aba ${x.aba} · ${itens} itens · total ${x.total !== null ? fmt(x.total) : 'sem linha TOTAL'} · modelo lista única`;
+          } else if (x.publi) {
+            info.textContent = `${file.name} · aba ${x.aba} (última) · modelo Publi · ${x.blocos.length} contas · saldo do balancete ${x.total !== null ? fmt(x.total) : 'não informado'}`;
           } else {
             info.textContent = `${file.name} · aba ${x.aba} · ${x.blocos.length} cadastros · total ${x.total !== null ? fmt(x.total) : 'sem linha TOTAL'}`;
           }
@@ -1260,6 +1444,7 @@ async function montarExcel(ExcelJS, res, meta) {
       resultado = Core.conciliarContaUnica(raz, state.modo);
     } else {
       const compCopia = comp ? JSON.parse(JSON.stringify(comp)) : null;
+      if (raz.publi && compCopia) Core.replicarContasPubli(compCopia, raz);
       resultado = Core.conciliar(compCopia, raz, state.modo);
     }
     state.base = resultado; state.demo = demo;
@@ -1272,8 +1457,17 @@ async function montarExcel(ExcelJS, res, meta) {
       arqComp: (comp && comp.arquivo) || 'sem composição anterior',
       arqRaz: raz.arquivo || 'exemplo',
       modoB: !comp && !raz.modeloConta,
-      contaUnica: !!raz.modeloConta
+      contaUnica: !!raz.modeloConta,
+      publi: !!raz.publi,
+      cnpjEmp: (raz.info && raz.info.cnpj) || '',
+      fimPeriodo: (() => { // Publi: "Período: Jan/26 a Mai/26" → 31/05/2026
+        const m = raz.publi && (raz.info.periodo || '').match(/a\s+([A-Za-zç]{3})\/(\d{2})/i); if (!m) return null;
+        const mes = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'].indexOf(m[1].toLowerCase()); if (mes < 0) return null;
+        const a = 2000 + parseInt(m[2], 10), d = new Date(Date.UTC(a, mes + 1, 0)).getUTCDate();
+        return String(d).padStart(2, '0') + '/' + String(mes + 1).padStart(2, '0') + '/' + a;
+      })()
     };
+    if (!state.meta.cnpj && state.meta.cnpjEmp) state.meta.cnpj = state.meta.cnpjEmp;
     state.aceites = raz.modeloConta ? {} : lerAceites();
     state.retomados = Object.keys(state.aceites).length;
     state.res = Core.aplicarAceites(state.base, state.aceites, state.modo);
@@ -1386,7 +1580,7 @@ async function montarExcel(ExcelJS, res, meta) {
       const stTxt = c.status === 'QUITADOS' && state.modo === 'fornecedor' ? 'PAGOS' : c.status;
       let h = `<tr class="cli${open ? ' open' : ''}" data-k="${esc(c.cnpj)}" tabindex="0" aria-expanded="${open}">
         <td><span class="caret">›</span><span class="st ${ABR[c.status] || 'PEN'}">${stTxt}</span></td>
-        <td class="num">${esc(c.cnpj)}</td><td>${esc(c.nome)}${flag ? ' <span class="flag" title="Ponto para apuração">●</span>' : ''}</td>
+        <td class="num">${esc(c.cnpj)}${c.doc && c.doc !== c.cnpj ? '<br><span class="hint">' + esc(c.doc) + '</span>' : ''}</td><td>${esc(c.nome)}${flag ? ' <span class="flag" title="Ponto para apuração">●</span>' : ''}</td>
         <td class="n">${money(c.compSaldo)}</td><td class="n">${money(c.deb)}</td><td class="n">${money(c.cred)}</td><td class="n">${money(c.final)}</td><td class="n">${c.itens.length}</td></tr>`;
       if (open) {
         const fora = state.res.fora && state.res.fora.find(f => f.cnpj === c.cnpj);
