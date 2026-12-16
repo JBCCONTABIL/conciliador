@@ -277,18 +277,19 @@ const Core = (() => {
   }
   /* --- nfDoHistorico: extrai nº da NF do histórico de conta única --- */
   function nfDoHistorico(h) {
+    // aceita NF de 1 a 9 dígitos: a numeração pode recomeçar do 1 (ex.: "consumidor 2", "NOTA FISCAL 000000001")
     const hu = s(h).toUpperCase().trim();
-    // histórico só número: "55426.0" ou "55426"
-    let m = hu.match(/^(\d{4,6})(?:\.0)?$/);
+    // histórico só número: "55426.0", "55426" ou "7"
+    let m = hu.match(/^0*(\d{1,9})(?:\.0)?$/);
     if (m) return parseInt(m[1], 10);
     // "55426 SALDO" — saldo residual de NF parcialmente baixada
-    m = hu.match(/^(\d{4,6})\s+SALDO\b/);
+    m = hu.match(/^0*(\d{1,9})\s+SALDO\b/);
     if (m) return parseInt(m[1], 10);
-    // "consumidor 55382" / número no fim
-    m = hu.match(/\b(\d{4,6})\s*$/);
+    // "NOTA FISCAL 000055386" / "NUMERO 000000007" / "NF 55386" / "NF-12"
+    m = hu.match(/\b(?:NUMERO|NOTA FISCAL|NFS?-?E?)[\s:º°.-]*0*(\d{1,9})\b/);
     if (m) return parseInt(m[1], 10);
-    // "NOTA FISCAL 000055386" / "NUMERO 000055391" / "NF 55386"
-    m = hu.match(/(?:NUMERO|NOTA FISCAL|NF)\s+0*(\d{4,6})/);
+    // "consumidor 55382" / "consumidor 2" — número no fim (não pega datas como "02.10" nem valores "3,00")
+    m = hu.match(/(?:^|[^\d.,\/])0*(\d{1,9})\s*$/);
     if (m) return parseInt(m[1], 10);
     return null;
   }
